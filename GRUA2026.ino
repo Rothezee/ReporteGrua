@@ -15,7 +15,6 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
-#include <Ticker.h>
 #include <EEPROM.h> // Necesaria para el modo interno
 
 // Dirección I2C de la EEPROM externa
@@ -68,7 +67,6 @@ LiquidCrystal_I2C lcd(0x27, lcdColumns, lcdRows);
 
 WiFiClient espClient;
 PubSubClient client(espClient);
-Ticker tickerPulso;
 
 // --- VARIABLES GLOBALES ---
 unsigned long X = 0;
@@ -88,7 +86,6 @@ unsigned int Y;
 int Z = 0;
 int distancia = 0;
 int tiempo = 0;
-unsigned int CTIEMPO = 0;
 int AUX = 0;
 int monedasAcumuladas = 0;
 // Pulsos ISR: 1 ficha = 1 pulso HIGH→LOW→HIGH (re-arm en HIGH, sin lockout largo)
@@ -99,7 +96,7 @@ const unsigned long COIN_DEBOUNCE_US = 10000; // 10 ms anti-rebote entre flancos
 int16_t FICHAS_POR_JUEGO = 1;
 int16_t MODO_MAQUINA = MODO_COIN;
 int16_t ID_DISPOSITIVO = 1;
-char CODIGO_HARDWARE[6] = "1"; // ID numerico (client ID MQTT y topics)
+char CODIGO_HARDWARE[6] = "1"; // ID numerico (client ID MQTT y topics). Solo lo usa tareaRed
 int CREDITO = 0;
 unsigned long lastPinzaTick = 0;
 bool epinzaArmado = false;
@@ -139,7 +136,6 @@ unsigned long infrarrojoDesde = 0;
 const unsigned long INFRARROJO_CONFIRMACION_MS = 50;
 char DAT;
 int TIEMPO7 = 0;
-unsigned long TIEMPO8 = 0;
 int TIEMPO9 = 0;
 int AUXSIM = 0;
 int16_t TIEMPO5 = 0;
@@ -148,23 +144,41 @@ int prevPPFIJO = 0;
 int prevBANK = 0;
 int prevPAGO = 0;
 int prevFICHAS_TOTAL = 0;
-int AUXDATO3 = 0;
 
-unsigned long lastTelemetriaEnvio = 0;
-int lastTelPago = -1;
-int lastTelCoin = -1;
-int lastTelPremios = -1;
-int lastTelBanco = -1;
-int lastTelCoins = -1;
-const unsigned long TELEMETRIA_DEDUP_MS = 3000;
+// --- RED (corre en su propia tarea, nucleo 0) ---
+// REGLA: WiFi, client, CODIGO_HARDWARE, topic_* y lastTelCoin son SOLO de
+// tareaRed. El juego se comunica unicamente con publicarContadores() y
+// aplicarIdDispositivo(), que nunca esperan a la red.
+struct ContadoresRed {
+    int pago;
+    int coin;    // partidas / juegos jugados (PJFIJO)
+    int premios;
+    int banco;
+    int coins;   // fichas ingresadas (total acumulado)
+};
+ContadoresRed contadoresRed = {0, 0, 0, 0, 0};
+portMUX_TYPE muxContadores = portMUX_INITIALIZER_UNLOCKED;
+volatile int idSolicitado = 1;  // lo escribe el juego, lo aplica tareaRed
 
-volatile bool debeEnviarHeartbeat = false;
-unsigned long lastWifiBeginAttempt = 0;
+int lastTelCoin = -1;           // ultima partida reportada (-1 = ninguna)
+const unsigned long HEARTBEAT_MS = 60000;
 // Solo forzar WiFi.begin() si sigue caido tras este tiempo (evita pelear con auto-reconnect)
 const unsigned long WIFI_RETRY_MS = 30000;
+// Espera entre intentos al broker: 5, 10, 30 y despues siempre 60 s
+const unsigned long MQTT_ESPERAS_MS[] = {5000, 10000, 30000, 60000};
+const int MQTT_ESPERAS_N = sizeof(MQTT_ESPERAS_MS) / sizeof(MQTT_ESPERAS_MS[0]);
+
+// --- TIEMPOS DEL JUEGO (en ms: no dependen de la velocidad del loop) ---
+const unsigned long MENU_PULSADO_MS = 50;       // DATO3 apretado para entrar al menu
+const unsigned long BARRERA_IR_MS = 5;          // cada cuanto mirar el infrarrojo
+const unsigned long BARRERA_ULTRA_MS = 25;      // cada cuanto disparar el ultrasonido
+const unsigned long BANKTIEMPO_MS = 18000;      // cada cuanto baja BANKTIEMPO
+unsigned long ultimaLecturaBarrera = 0;
+unsigned long ultimoBankTiempo = 0;
+unsigned long menuPulsadoDesde = 0;
+bool menuPulsado = false;
 
 bool pantallaSucia = true;
-unsigned long lastMqttReconnectAttempt = 0;
 
 bool eepromNeedsCommit = false;
 
@@ -177,15 +191,6 @@ void flushEEPROM() {
         eepromNeedsCommit = false;
     }
 #endif
-}
-
-void resetEstadoTelemetria() {
-    lastTelPago = -1;
-    lastTelCoin = -1;
-    lastTelPremios = -1;
-    lastTelBanco = -1;
-    lastTelCoins = -1;
-    lastTelemetriaEnvio = 0;
 }
 
 // ============================================================================
@@ -304,11 +309,6 @@ unsigned int getEEPROMUint(int address) {
 // RED Y MQTT
 // ============================================================================
 
-bool enviarTelemetriaGrua();
-bool enviarTelemetriaSiNuevaPartida();
-bool enviarHeartbeat();
-void mantenerRed();
-void delayConRed(unsigned long ms);
 void leecoin();
 void IRAM_ATTR coinIsr();
 void programar();
@@ -316,144 +316,75 @@ void reconnectMQTT();
 void rearmarBarreraSiLibre();
 void leerbarrera();
 
-void construirTopicsMqtt() {
-    snprintf(topic_datos, sizeof(topic_datos), "maquinas/%s/datos", CODIGO_HARDWARE);
-    snprintf(topic_heartbeat, sizeof(topic_heartbeat), "maquinas/%s/heartbeat", CODIGO_HARDWARE);
+// ---------- Lado del juego (nucleo 1): nunca bloquea ----------
+
+// Deja los contadores actuales a la vista de tareaRed. Son acumulados, asi que
+// alcanza con el ultimo valor aunque el broker haya estado caido un rato.
+void publicarContadores() {
+    ContadoresRed c;
+    c.pago = PAGO;
+    c.coin = PJFIJO;
+    c.premios = PPFIJO;
+    c.banco = BANK;
+    c.coins = FICHAS_TOTAL;
+    portENTER_CRITICAL(&muxContadores);
+    contadoresRed = c;
+    portEXIT_CRITICAL(&muxContadores);
 }
 
+// Valida el ID y avisa a tareaRed, que se reconecta sola si cambio.
 void aplicarIdDispositivo() {
     if (ID_DISPOSITIVO < ID_DISPOSITIVO_MIN || ID_DISPOSITIVO > ID_DISPOSITIVO_MAX) {
         ID_DISPOSITIVO = ID_DISPOSITIVO_MIN;
     }
-    snprintf(CODIGO_HARDWARE, sizeof(CODIGO_HARDWARE), "%d", (int)ID_DISPOSITIVO);
-    construirTopicsMqtt();
+    idSolicitado = ID_DISPOSITIVO;
 }
 
-bool telemetriaEsDuplicada(int pago, int coin, int premios, int banco, int coins) {
-    if (pago != lastTelPago || coin != lastTelCoin ||
-        premios != lastTelPremios || banco != lastTelBanco ||
-        coins != lastTelCoins) {
-        return false;
-    }
-    return (millis() - lastTelemetriaEnvio) < TELEMETRIA_DEDUP_MS;
-}
-
-void marcarTelemetriaEnviada(int pago, int coin, int premios, int banco, int coins) {
-    lastTelPago = pago;
-    lastTelCoin = coin;
-    lastTelPremios = premios;
-    lastTelBanco = banco;
-    lastTelCoins = coins;
-    lastTelemetriaEnvio = millis();
-}
-
-void connectToWiFi() {
-    if (WiFi.status() == WL_CONNECTED) return;
-
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    WiFi.setTxPower(WIFI_POWER_19_5dBm);
-    WiFi.setAutoReconnect(true);
-    WiFi.persistent(true);
-
-    // disconnect(false) no borra credenciales; true a veces deja el STA colgado
-    WiFi.disconnect(false);
-    delay(200);
-
-    Serial.println("Conectando a WiFi...");
-    WiFi.begin(ssid, password);
-    lastWifiBeginAttempt = millis();
-
-    // ~20 intentos x 500 ms ≈ 10 s (como antes)
-    int retry = 0;
-    const int maxRetry = 20;
-    while (WiFi.status() != WL_CONNECTED && retry < maxRetry) {
-        delay(500);
-        Serial.print(".");
-        retry++;
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("\nWiFi Conectado");
-        Serial.print("IP: ");
-        Serial.println(WiFi.localIP());
-        Serial.print("RSSI: ");
-        Serial.println(WiFi.RSSI());
-    } else {
-        Serial.println("\nWiFi no conecto en setup; auto-reconnect + retry en loop");
-    }
-}
-
-void mantenerRed() {
-    if (debeEnviarHeartbeat) {
-        enviarHeartbeat();
-        debeEnviarHeartbeat = false;
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-        if (!client.connected()) reconnectMQTT();
-        client.loop();
-        return;
-    }
-
-    // Un solo camino de reconexion:
-    // 1) setAutoReconnect(true) trabaja solo
-    // 2) solo si sigue caido > WIFI_RETRY_MS: disconnect + un begin limpio
-    // Nunca spamear begin mientras el STA ya esta "connecting"
-    unsigned long ahora = millis();
-    if (ahora - lastWifiBeginAttempt < WIFI_RETRY_MS) return;
-    lastWifiBeginAttempt = ahora;
-
-    Serial.print("WiFi caido (status=");
-    Serial.print((int)WiFi.status());
-    Serial.println("): reconexion limpia");
-
-    WiFi.disconnect(false); // corta intento en curso (evita "sta is connecting")
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    WiFi.setTxPower(WIFI_POWER_19_5dBm);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(ssid, password);
-}
-
-void delayConRed(unsigned long ms) {
+void delayConMonedas(unsigned long ms) {
     unsigned long inicio = millis();
     while (millis() - inicio < ms) {
-        leecoin(); // monedero antes que red (red puede bloquear)
-        mantenerRed();
-        delay(10);
+        leecoin();
+        delay(1);
     }
 }
 
+// ---------- Lado de la red (tareaRed, nucleo 0) ----------
 
-void reconnectMQTT() {
-    // Solo intentamos reconectar cada 5 segundos para no bloquear la máquina
-    if (millis() - lastMqttReconnectAttempt > 5000) {
-        lastMqttReconnectAttempt = millis();
-        
-        Serial.print("Intentando reconexión MQTT...");
-        // Intentar conectar (esto es rápido y no bloquea)
-        if (client.connect(CODIGO_HARDWARE, "maquinas/status", 1, true, "offline")) {
-            Serial.println("¡Conectado!");
-            client.publish("maquinas/status", "online");
-            enviarTelemetriaSiNuevaPartida();
-        } else {
-            Serial.print("Fallo rc="); 
-            Serial.println(client.state());
-        }
-    }
+void configurarIdRed(int id) {
+    snprintf(CODIGO_HARDWARE, sizeof(CODIGO_HARDWARE), "%d", id);
+    snprintf(topic_datos, sizeof(topic_datos), "maquinas/%s/datos", CODIGO_HARDWARE);
+    snprintf(topic_heartbeat, sizeof(topic_heartbeat), "maquinas/%s/heartbeat", CODIGO_HARDWARE);
 }
 
-bool enviarTelemetriaGrua() {
-    if (!client.connected()) return false;
+void iniciarWiFi() {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false); // corta intento en curso (evita "sta is connecting"); no borra credenciales
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(ssid, password);
+}
 
-    int pago = PAGO;
-    int coin = PJFIJO;       // partidas / juegos jugados
-    int premios = PPFIJO;
-    int banco = BANK;
-    int coins = FICHAS_TOTAL; // fichas ingresadas (total acumulado)
+bool conectarMQTT() {
+    Serial.print("Intentando reconexion MQTT...");
+    if (client.connect(CODIGO_HARDWARE, "maquinas/status", 1, true, "offline")) {
+        Serial.println("Conectado!");
+        client.publish("maquinas/status", "online");
+        return true;
+    }
+    Serial.print("Fallo rc=");
+    Serial.println(client.state());
+    return false;
+}
 
-    if (telemetriaEsDuplicada(pago, coin, premios, banco, coins)) return true;
+// Publica solo si hay una partida que todavia no se reporto.
+void enviarTelemetriaSiNuevaPartida() {
+    ContadoresRed c;
+    portENTER_CRITICAL(&muxContadores);
+    c = contadoresRed;
+    portEXIT_CRITICAL(&muxContadores);
+
+    if (lastTelCoin >= 0 && c.coin <= lastTelCoin) return;
 
     JsonDocument doc;
     doc["action"] = 2;
@@ -461,32 +392,21 @@ bool enviarTelemetriaGrua() {
     doc["codigo_hardware"] = CODIGO_HARDWARE;
     doc["tipo_maquina"] = TIPO_MAQUINA;
     JsonObject payload = doc["payload"].to<JsonObject>();
-    payload["pago"] = pago;
-    payload["coin"] = coin;
-    payload["premios"] = premios;
-    payload["banco"] = banco;
-    payload["coins"] = coins;
+    payload["pago"] = c.pago;
+    payload["coin"] = c.coin;
+    payload["premios"] = c.premios;
+    payload["banco"] = c.banco;
+    payload["coins"] = c.coins;
 
     char buffer[320];
     serializeJson(doc, buffer);
     if (client.publish(topic_datos, buffer)) {
-        marcarTelemetriaEnviada(pago, coin, premios, banco, coins);
+        lastTelCoin = c.coin;
         Serial.println("Telemetria MQTT enviada");
-        return true;
     }
-    return false;
 }
 
-bool enviarTelemetriaSiNuevaPartida() {
-    if (PJFIJO <= lastTelCoin && lastTelCoin >= 0) return false;
-    return enviarTelemetriaGrua();
-}
-
-void activarHeartbeat() { debeEnviarHeartbeat = true; }
-
-bool enviarHeartbeat() {
-    if (!client.connected()) return false;
-
+void enviarHeartbeat() {
     JsonDocument doc;
     doc["action"] = 1;
     doc["dni_admin"] = DNI_ADMIN;
@@ -496,11 +416,87 @@ bool enviarHeartbeat() {
 
     char buffer[160];
     serializeJson(doc, buffer);
-    if (client.publish(topic_heartbeat, buffer)) {
-        Serial.println("Heartbeat enviado");
-        return true;
+    if (client.publish(topic_heartbeat, buffer)) Serial.println("Heartbeat enviado");
+}
+
+void tareaRed(void*) {
+    int idActual = idSolicitado;
+    configurarIdRed(idActual);
+    client.setServer(mqtt_server, mqtt_port);
+    client.setBufferSize(512);
+    client.setKeepAlive(60);
+    client.setSocketTimeout(15);
+
+    WiFi.persistent(true);
+    Serial.println("Conectando a WiFi...");
+    iniciarWiFi();
+
+    unsigned long ultimoWifi = millis();
+    unsigned long ultimoHeartbeat = millis();
+    unsigned long ultimoMqtt = 0;
+    unsigned long esperaMqtt = 0; // 0 = intentar ya
+    int fallosMqtt = 0;
+    bool wifiConectado = false;
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+
+        if (idSolicitado != idActual) {
+            if (client.connected()) client.disconnect();
+            idActual = idSolicitado;
+            configurarIdRed(idActual);
+            esperaMqtt = 0;
+        }
+
+        if (WiFi.status() != WL_CONNECTED) {
+            wifiConectado = false;
+            // Auto-reconnect trabaja solo; forzar un begin limpio cada WIFI_RETRY_MS
+            if (millis() - ultimoWifi >= WIFI_RETRY_MS) {
+                ultimoWifi = millis();
+                Serial.println("WiFi caido: reconexion limpia");
+                iniciarWiFi();
+            }
+            continue;
+        }
+
+        if (!wifiConectado) {
+            wifiConectado = true;
+            fallosMqtt = 0;
+            esperaMqtt = 0;
+            Serial.print("WiFi conectado, IP: ");
+            Serial.println(WiFi.localIP());
+        }
+        ultimoWifi = millis(); // los 30 s se cuentan desde que se cae
+
+        if (!client.connected()) {
+            if (millis() - ultimoMqtt < esperaMqtt) continue;
+            bool ok = conectarMQTT(); // puede tardar: solo espera esta tarea
+            ultimoMqtt = millis();
+            if (ok) {
+                fallosMqtt = 0;
+                esperaMqtt = MQTT_ESPERAS_MS[0]; // minimo si se corta enseguida
+            } else {
+                esperaMqtt = MQTT_ESPERAS_MS[fallosMqtt];
+                if (fallosMqtt < MQTT_ESPERAS_N - 1) fallosMqtt++;
+                continue;
+            }
+        }
+
+        client.loop();
+        enviarTelemetriaSiNuevaPartida();
+        if (millis() - ultimoHeartbeat >= HEARTBEAT_MS) {
+            ultimoHeartbeat = millis();
+            enviarHeartbeat();
+        }
     }
-    return false;
+}
+
+void iniciarTareaRed() {
+    // Prioridad 0 (idle) a proposito: PubSubClient espera al broker sin ceder la
+    // CPU. Con prioridad mayor dejaria sin correr al idle del nucleo 0 y el
+    // watchdog reiniciaria la placa a los 5 s.
+    BaseType_t ok = xTaskCreatePinnedToCore(tareaRed, "red", 8192, NULL, tskIDLE_PRIORITY, NULL, 0);
+    if (ok != pdPASS) Serial.println("ERROR: no se pudo crear la tarea de red");
 }
 
 // ============================================================================
@@ -546,7 +542,7 @@ void sincronizarPrevContadores() {
     prevFICHAS_TOTAL = FICHAS_TOTAL;
 }
 
-// Solo actualiza contadores/RAM/EEPROM-put. Flush y MQTT los hace leecoin() al final del lote.
+// Solo actualiza contadores/RAM/EEPROM-put. Flush y aviso a la red los hace leecoin() al final del lote.
 void registrarPartidoPorMoneda() {
     if (MODO_MAQUINA == MODO_CONTROL) {
         CREDITO++;
@@ -569,38 +565,45 @@ void registrarPartidoPorMoneda() {
     marcarPantalla();
 }
 
+// true cuando ya paso el intervalo desde la ultima lectura de la barrera.
+bool tocaLeerBarrera() {
+    unsigned long intervalo = (BARRERAAUX2 == 1) ? BARRERA_ULTRA_MS : BARRERA_IR_MS;
+    if (millis() - ultimaLecturaBarrera < intervalo) return false;
+    ultimaLecturaBarrera = millis();
+    return true;
+}
+
 void tareasIdle() {
     leecoin();
 
     if (PJFIJO != prevPJFIJO || PPFIJO != prevPPFIJO || BANK != prevBANK ||
         PAGO != prevPAGO || FICHAS_TOTAL != prevFICHAS_TOTAL) {
         sincronizarPrevContadores();
+        publicarContadores();
         marcarPantalla();
     }
 
-    if (digitalRead(DATO3) == LOW) AUXDATO3++;
-    else AUXDATO3 = 0;
-
-    if (digitalRead(DATO3) == LOW && AUXDATO3 == 30) {
-        tickerPulso.detach();
+    if (digitalRead(DATO3) == HIGH) {
+        menuPulsado = false;
+    } else if (!menuPulsado) {
+        menuPulsado = true;
+        menuPulsadoDesde = millis();
+    } else if (millis() - menuPulsadoDesde >= MENU_PULSADO_MS) {
         programar();
-        tickerPulso.attach(60, activarHeartbeat);
-        AUXDATO3 = 0;
+        menuPulsado = false;
     }
 
-    CTIEMPO++;
-    if (CTIEMPO >= 18000 && BANKTIEMPO > 0) {
-        CTIEMPO = 0; BANKTIEMPO--;
+    if (BANKTIEMPO == 0) {
+        ultimoBankTiempo = millis();
+    } else if (millis() - ultimoBankTiempo >= BANKTIEMPO_MS) {
+        ultimoBankTiempo = millis();
+        BANKTIEMPO--;
         marcarPantalla();
     }
 
-    if (TIEMPO8 < 200) {
-        TIEMPO8++;
-        if (TIEMPO8 == 199) {
-            TIEMPO8 = 0;
-            rearmarBarreraSiLibre();
-            if (BARRERAAUX == LOW) leerbarrera();
-        }
+    if (tocaLeerBarrera()) {
+        rearmarBarreraSiLibre();
+        if (BARRERAAUX == LOW) leerbarrera();
     }
 }
 
@@ -620,7 +623,7 @@ void IRAM_ATTR coinIsr() {
     }
 }
 
-// Drena pulsos de la ISR y aplica contadores. Un solo flush EEPROM + telemetria al final.
+// Drena pulsos de la ISR y aplica contadores. Un solo flush EEPROM + aviso a la red al final.
 void leecoin() {
     noInterrupts();
     uint32_t n = coinPulsesPendientes;
@@ -629,7 +632,6 @@ void leecoin() {
     if (n == 0) return;
 
     int fichasPorJuego = FICHAS_POR_JUEGO < 1 ? 1 : FICHAS_POR_JUEGO;
-    unsigned int pjAntes = PJFIJO;
 
     for (uint32_t i = 0; i < n; i++) {
         FICHAS_TOTAL++;
@@ -642,9 +644,7 @@ void leecoin() {
     }
 
     flushEEPROM();
-    if (PJFIJO > pjAntes) {
-        enviarTelemetriaSiNuevaPartida();
-    }
+    publicarContadores();
 }
 
 void rearmarBarreraSiLibre() {
@@ -703,6 +703,7 @@ void leerbarrera() {
                 putEEPROM(9, BANK);
             }
             sincronizarPrevContadores();
+            publicarContadores();
             marcarPantalla();
             flushEEPROM();
         }
@@ -735,6 +736,7 @@ void leerbarrera() {
             putEEPROMUint(29, PPFIJO);
             putEEPROM(9, BANK);
             sincronizarPrevContadores();
+            publicarContadores();
             marcarPantalla();
             flushEEPROM();
         }
@@ -744,15 +746,6 @@ void leerbarrera() {
 // ============================================================================
 // PINZA (solo MODO CONTROL)
 // ============================================================================
-
-void delayConMonedas(unsigned long ms) {
-    unsigned long inicio = millis();
-    while (millis() - inicio < ms) {
-        leecoin();
-        mantenerRed();
-        delay(1);
-    }
-}
 
 void jugarPinza() {
     int auxtbarrera = 0;
@@ -778,8 +771,8 @@ void jugarPinza() {
     sincronizarPrevContadores();
     marcarPantalla();
     actualizarPantalla();
+    publicarContadores();
     flushEEPROM();
-    enviarTelemetriaSiNuevaPartida();
 
     Z = random(5);
 
@@ -791,16 +784,11 @@ void jugarPinza() {
         while (auxtbarrera == HIGH) {
             while (X < 3000) {
                 leecoin();
-                mantenerRed();
                 if (digitalRead(EPINZA) == HIGH) X = 0;
                 if (X == 150) analogWrite(SPINZA, 0);
                 if (digitalRead(EPINZA) == LOW) { X++; delay(1); }
 
-                if (TIEMPO8 <= 20) TIEMPO8++;
-                if (TIEMPO8 >= 19) {
-                    TIEMPO8 = 0;
-                    if (BARRERAAUX == LOW) leerbarrera();
-                }
+                if (BARRERAAUX == LOW && tocaLeerBarrera()) leerbarrera();
                 if (X == 2998) auxtbarrera = LOW;
                 if (BARRERAAUX == HIGH) { auxtbarrera = LOW; break; }
                 if (millis() - inicioJuego > TIMEOUT_JUEGO_MS) { auxtbarrera = LOW; break; }
@@ -836,17 +824,12 @@ void jugarPinza() {
         while (auxtbarrera == HIGH) {
             while (X < 3000) {
                 leecoin();
-                mantenerRed();
 
                 if (digitalRead(EPINZA) == HIGH) X = 0;
                 if (X == 150) analogWrite(SPINZA, 0);
                 if (digitalRead(EPINZA) == LOW) { X++; delay(1); }
 
-                if (TIEMPO8 <= 20) TIEMPO8++;
-                if (TIEMPO8 >= 19) {
-                    TIEMPO8 = 0;
-                    if (BARRERAAUX == LOW) leerbarrera();
-                }
+                if (BARRERAAUX == LOW && tocaLeerBarrera()) leerbarrera();
                 if (X == 2998) auxtbarrera = LOW;
                 if (BARRERAAUX == HIGH) { auxtbarrera = LOW; break; }
                 if (millis() - inicioJuego > TIMEOUT_JUEGO_MS) { auxtbarrera = LOW; break; }
@@ -856,7 +839,7 @@ void jugarPinza() {
     }
 
     analogWrite(SPINZA, 0);
-    TIEMPO8 = 0; X = 0; A = 0;
+    X = 0; A = 0;
     marcarPantalla();
 }
 
@@ -892,23 +875,22 @@ void ajustebarrera() {
         tiempo = pulseIn(echo, HIGH);
         distancia = tiempo / 10;
         if ((distancia + 130) < RDISTANCIA || (distancia - 130) > RDISTANCIA) BARRERA = HIGH;
-        if (BARRERA == HIGH) { lcd.setCursor(0, 1); lcd.print("###"); delayConRed(1000); }
+        if (BARRERA == HIGH) { lcd.setCursor(0, 1); lcd.print("###"); delayConMonedas(1000); }
     }
     if (BARRERAAUX2 == 0) {
         if (digitalRead(DATO7) == HIGH) BARRERA = HIGH;
-        if (BARRERA == HIGH) { AUXSIM = HIGH; lcd.setCursor(0, 1); lcd.print("###"); delayConRed(1000); }
+        if (BARRERA == HIGH) { AUXSIM = HIGH; lcd.setCursor(0, 1); lcd.print("###"); delayConMonedas(1000); }
     }
 }
 
 bool leerBotonConDebounce(int pin, int delayMs = 50) {
     if (digitalRead(pin) == LOW) {
-        delayConRed(delayMs);
+        delayConMonedas(delayMs);
         if (digitalRead(pin) == LOW) {
             while (digitalRead(pin) == LOW) {
                 delay(10);
-                mantenerRed();
             }
-            delayConRed(50);
+            delayConMonedas(50);
             return true;
         }
     }
@@ -970,26 +952,23 @@ void programar() {
     lcd.print("VERSION 1.8");
     lcd.setCursor(0,1);
     lcd.print("11/10/26");
-    delayConRed(500);
+    delayConMonedas(500);
     
     // Esperar a que se suelte DATO3 si está presionado
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);  // Delay adicional
+    delayConMonedas(100);  // Delay adicional
     
     // Esperar a que se presione DATO3
     while (digitalRead(DATO3) == HIGH) {
         delay(20);
-        mantenerRed();
     }
     // Esperar a que se suelte
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
 
     // Pantalla PJ/PP
     lcd.clear();
@@ -1001,31 +980,27 @@ void programar() {
     lcd.print("PP:");
     lcd.setCursor(4,1);
     lcd.print(PPFIJO);
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         delay(20);
-        mantenerRed();
     }
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     GRUADISPLAY = 0;
     graficar();
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         delay(20);
-        mantenerRed();
     }
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     GRUADISPLAY = getEEPROM(37);
 
@@ -1035,7 +1010,7 @@ void programar() {
     lcd.print("BORRA CONTADORES");
     lcd.setCursor(0,1);
     lcd.print("NO");
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         if (leerBotonConDebounce(DATO6)) {
@@ -1049,15 +1024,13 @@ void programar() {
             lcd.print("NO");
         }
         delay(10);
-        mantenerRed();
     }
     
     // Esperar a que se suelte DATO3
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     if (BORRARCONTADORES == HIGH) {
         putEEPROMUint(1, 0);
@@ -1072,7 +1045,7 @@ void programar() {
         lcd.clear();
         lcd.setCursor(0,0);
         lcd.print("BORRADOS");
-        delayConRed(1000);
+        delayConMonedas(1000);
     }
 
     // Display Modo
@@ -1087,7 +1060,7 @@ void programar() {
         lcd.setCursor(0,1);
         lcd.print("Modo Coin");
     }
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         if (leerBotonConDebounce(DATO6)) {
@@ -1107,14 +1080,12 @@ void programar() {
             lcd.print("Modo Coin");
         }
         delay(10);
-        mantenerRed();
     }
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     putEEPROM(37, GRUADISPLAY);
 
@@ -1122,7 +1093,7 @@ void programar() {
     lcd.clear();
     lcd.setCursor(0,0);
     lcd.print("AJUSTAR PAGO");
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0,1);
@@ -1135,14 +1106,12 @@ void programar() {
         if (up > 0) PAGO += up;
         if (down > 0) PAGO -= down;
         delay(10);
-        mantenerRed();
     }
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     putEEPROM(13, PAGO);
 
@@ -1150,7 +1119,7 @@ void programar() {
     lcd.clear();
     lcd.setCursor(0, 0);
     lcd.print("FICHAS/JUEGO");
-    delayConRed(500);
+    delayConMonedas(500);
 
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0, 1);
@@ -1169,14 +1138,12 @@ void programar() {
             if (FICHAS_POR_JUEGO < 1) FICHAS_POR_JUEGO = 1;
         }
         delay(10);
-        mantenerRed();
     }
 
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
 
     putEEPROM(EEPROM_FICHAS_POR_JUEGO, FICHAS_POR_JUEGO);
 
@@ -1187,7 +1154,7 @@ void programar() {
     lcd.setCursor(0,1);
     if (MODO_MAQUINA == MODO_CONTROL) lcd.print("CONTROL");
     else lcd.print("COIN");
-    delayConRed(500);
+    delayConMonedas(500);
 
     while (digitalRead(DATO3) == HIGH) {
         if (leerBotonConDebounce(DATO6)) {
@@ -1207,14 +1174,12 @@ void programar() {
             lcd.print("CONTROL");
         }
         delay(10);
-        mantenerRed();
     }
 
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
 
     putEEPROM(EEPROM_MODO_MAQUINA, MODO_MAQUINA);
 
@@ -1222,7 +1187,7 @@ void programar() {
     lcd.clear();
     lcd.setCursor(0, 0);
     lcd.print("ID DISPOSITIVO");
-    delayConRed(500);
+    delayConMonedas(500);
 
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0, 1);
@@ -1241,25 +1206,22 @@ void programar() {
             if (ID_DISPOSITIVO < ID_DISPOSITIVO_MIN) ID_DISPOSITIVO = ID_DISPOSITIVO_MIN;
         }
         delay(10);
-        mantenerRed();
     }
 
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
 
     putEEPROM(EEPROM_ID_DISPOSITIVO, ID_DISPOSITIVO);
     flushEEPROM();
     aplicarIdDispositivo();
-    if (client.connected()) client.disconnect();
 
     // AJUSTAR TIEMPO
     lcd.clear();
     lcd.setCursor(0,0);
     lcd.print("AJUSTAR TIEMPO");
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0,1);
@@ -1278,14 +1240,12 @@ void programar() {
             if (TIEMPO < 500) TIEMPO = 500;
         }
         delay(10);
-        mantenerRed();
     }
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     putEEPROM(17, TIEMPO);
 
@@ -1293,7 +1253,7 @@ void programar() {
     lcd.clear();
     lcd.setCursor(0,0);
     lcd.print("TIEMPO F. FUERTE");
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0,1);
@@ -1312,14 +1272,12 @@ void programar() {
             if (TIEMPO5 < 0) TIEMPO5 = 0;
         }
         delay(10);
-        mantenerRed();
     }
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     putEEPROM(41, TIEMPO5);
 
@@ -1327,7 +1285,7 @@ void programar() {
     lcd.clear();
     lcd.setCursor(0,0);
     lcd.print("AJUSTAR FUERZA");
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0,1);
@@ -1346,14 +1304,12 @@ void programar() {
             if (FUERZA < 5) FUERZA = 5;
         }
         delay(10);
-        mantenerRed();
     }
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     putEEPROM(21, FUERZA);
 
@@ -1369,7 +1325,7 @@ void programar() {
         lcd.setCursor(0,1);
         lcd.print("ULTRASONIDO");
     }
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         if (leerBotonConDebounce(DATO6)) {
@@ -1389,22 +1345,21 @@ void programar() {
             lcd.print("ULTRASONIDO");
         }
         delay(10);
-        mantenerRed();
     }
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
     
     putEEPROM(33, BARRERAAUX2);
+    flushEEPROM(); // grabar tambien tiempo, fuerza y tipo de barrera
 
     // PRUEBA BARRERA
     lcd.clear();
     lcd.setCursor(0,0);
     lcd.print("PRUEBA BARRERA");
-    delayConRed(500);
+    delayConMonedas(500);
     
     while (digitalRead(DATO3) == HIGH) {
         lcd.setCursor(0,1);
@@ -1418,7 +1373,7 @@ void programar() {
         if (BARRERA == HIGH) {
             lcd.setCursor(0,1);
             lcd.print("###");
-            delayConRed(1000);
+            delayConMonedas(1000);
             BARRERA = LOW;
         }
         delay(50);
@@ -1426,12 +1381,11 @@ void programar() {
     
     while (digitalRead(DATO3) == LOW) {
         delay(20);
-        mantenerRed();
     }
-    delayConRed(100);
+    delayConMonedas(100);
 
     graficar();
-    delayConRed(500);
+    delayConMonedas(500);
     marcarPantalla();
 }
 
@@ -1451,10 +1405,6 @@ void setup() {
         Wire.begin(); // Iniciamos I2C igual para el LCD
         Serial.println("MODO: EEPROM INTERNA (FLASH)");
     }
-
-    WiFi.setSleep(false); // Evita que el ESP32 apague la antena para ahorrar batería
-    WiFi.setTxPower(WIFI_POWER_19_5dBm);
-    WiFi.setAutoReconnect(true); // El chip ESP32 intentará reconectarse solo al router en segundo plano
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
     analogWriteFrequency(SPINZA, PWM_FREQUENCY);
@@ -1489,6 +1439,7 @@ void setup() {
         putEEPROM(EEPROM_MODO_MAQUINA, MODO_COIN);
         putEEPROMUint(EEPROM_FICHAS_TOTAL, 0);
         putEEPROM(EEPROM_ID_DISPOSITIVO, 1);
+        flushEEPROM();
     }
 
     COIN = getEEPROMUint(1); CONTSALIDA = getEEPROMUint(5);
@@ -1525,10 +1476,10 @@ void setup() {
     if (digitalRead(DATO3) == LOW){ 
         lcd.clear(); lcd.setCursor(0,0); lcd.print("CONT.FIJOS"); 
         lcd.setCursor(0,1); lcd.print("PJ:"); lcd.print(PJFIJO); 
-        lcd.print(" PP:"); lcd.print(PPFIJO); delayConRed(1000);
+        lcd.print(" PP:"); lcd.print(PPFIJO); delayConMonedas(1000);
         while (digitalRead(DATO3) == HIGH) delay(20);
     }
-    delayConRed(1000);
+    delayConMonedas(1000);
     
     Y = 2;
     while(B <= 10){ 
@@ -1540,13 +1491,9 @@ void setup() {
     
     digitalWrite(DATO11, 1);
     
-    // CONEXIÓN MQTT
-    connectToWiFi();
-    client.setServer(mqtt_server, mqtt_port);
-    client.setBufferSize(512);
-    client.setKeepAlive(60);
-    client.setSocketTimeout(15);
-    tickerPulso.attach(60, activarHeartbeat);
+    // RED: arranca en segundo plano, sin esperar a que conecte
+    publicarContadores();
+    iniciarTareaRed();
     marcarPantalla();
 }
 
@@ -1555,8 +1502,7 @@ void setup() {
 // ============================================================================
 
 void loop() {
-    leecoin(); // primero: pulsos ISR no dependen de red/MQTT
-    mantenerRed();
+    leecoin(); // primero: la red corre aparte, en tareaRed
     actualizarPantalla();
     tareasIdle();
 
