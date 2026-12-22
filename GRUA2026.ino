@@ -26,10 +26,10 @@
 const char* DNI_ADMIN = "00000000";
 const int TIPO_MAQUINA = 2;
 
-const char* ssid = "bonusplay2";
-const char* password = "86678216";
+const char* ssid = "TU_WIFI";
+const char* password = "TU_CLAVE";
 
-const char* mqtt_server = "mqtt.eclipseprojects.io";
+const char* mqtt_server = "IP_DEL_BROKER";
 const int mqtt_port = 1883;
 
 char topic_datos[48];
@@ -116,7 +116,24 @@ int TIEMPOAUX1 = 0;
 int FUERZAAUX2 = 0;
 int16_t GRUADISPLAY = 0;
 int16_t BARRERAAUX2 = 0;
-bool premioCoinPendiente = false;
+// Juegos que todavia pueden dar premio (1 premio por juego).
+// +1 por cada juego (COIN: al completar fichas; CONTROL: al activar la pinza)
+// -1 por cada premio contado. Sin vencimiento: un peluche trabado que el
+// operador destraba mas tarde se cuenta igual. Solo en RAM.
+uint16_t premiosPendientes = 0;
+// Tras contar un premio la barrera no se rearma durante este tiempo, aunque
+// queden juegos pendientes (evita contar 2 veces el mismo peluche que rebota).
+unsigned long ultimoPremioMs = 0;
+const unsigned long PREMIO_BLOQUEO_MS = 2000;
+
+void sumarPremioPendiente() {
+    if (premiosPendientes < 0xFFFF) premiosPendientes++;
+}
+
+void descontarPremioPendiente() {
+    if (premiosPendientes > 0) premiosPendientes--;
+    ultimoPremioMs = millis();
+}
 bool infrarrojoDetectando = false;
 unsigned long infrarrojoDesde = 0;
 const unsigned long INFRARROJO_CONFIRMACION_MS = 50;
@@ -541,12 +558,10 @@ void registrarPartidoPorMoneda() {
     COIN++;
     PJFIJO++;
     BANK++;
-    premioCoinPendiente = true;
-    infrarrojoDetectando = false;
-    infrarrojoDesde = 0;
-    // Si el infrarrojo ya esta tapado, espera que quede libre antes de armarse.
-    BARRERAAUX = (BARRERAAUX2 == 0 && digitalRead(DATO7) == HIGH) ? HIGH : LOW;
-    BARRERA = LOW;
+    sumarPremioPendiente();
+    // No se toca BARRERAAUX: si ya estaba armada sigue armada (no corta una
+    // deteccion en curso); si estaba desarmada, rearmarBarreraSiLibre() la arma
+    // cuando la rampa este libre.
     putEEPROMUint(1, COIN);
     putEEPROMUint(25, PJFIJO);
     putEEPROM(9, BANK);
@@ -633,15 +648,17 @@ void leecoin() {
 }
 
 void rearmarBarreraSiLibre() {
-    // COIN + infrarrojo: al encender queda desarmada hasta el primer juego.
-    // Despues de un premio, si la rampa vuelve a quedar libre, se rearma
-    // (permite destapar un peluche trabado y tirarlo por la barrera).
-    if (MODO_MAQUINA == MODO_COIN && BARRERAAUX2 == 0 && !premioCoinPendiente) {
+    // 1 juego = maximo 1 premio (cualquier modo y tipo de barrera).
+    // Sin juegos pendientes la barrera queda desarmada hasta el proximo juego.
+    if (premiosPendientes == 0) {
         BARRERAAUX = HIGH;
         return;
     }
 
     if (BARRERAAUX != HIGH) return;
+
+    // Recien contado un premio: esperar antes de rearmar (rebote del peluche).
+    if (millis() - ultimoPremioMs < PREMIO_BLOQUEO_MS) return;
 
     if (BARRERAAUX2 == 0) {
         if (digitalRead(DATO7) == LOW) {
@@ -662,10 +679,16 @@ void rearmarBarreraSiLibre() {
 }
 
 void leerbarrera() {
+    // Sin juegos pendientes no se cuenta nada.
+    if (premiosPendientes == 0) {
+        BARRERAAUX = HIGH;
+        return;
+    }
     if (BARRERAAUX2 == 1) {
         digitalWrite(triger, LOW); delayMicroseconds(2);
         digitalWrite(triger, HIGH); delayMicroseconds(10);
         tiempo = pulseIn(echo, HIGH, 30000);
+        if (tiempo == 0) return; // sin eco (timeout): lectura invalida, no es premio
         distancia = tiempo / 10;
         if ((distancia + 130) < RDISTANCIA || (distancia - 130) > RDISTANCIA) BARRERA = HIGH;
         if (BARRERA == HIGH) {
@@ -674,6 +697,7 @@ void leerbarrera() {
             if (digitalRead(DATO12) == HIGH) {
                 CONTSALIDA++; PPFIJO++; BANK -= PAGO;
                 BARRERAAUX = HIGH;
+                descontarPremioPendiente(); // este juego ya dio su premio
                 putEEPROMUint(5, CONTSALIDA);
                 putEEPROMUint(29, PPFIJO);
                 putEEPROM(9, BANK);
@@ -703,7 +727,8 @@ void leerbarrera() {
             lcd.setCursor(0, 1); lcd.print("###");
             CONTSALIDA++; PPFIJO++; BANK -= PAGO;
             BARRERA = LOW;
-            BARRERAAUX = HIGH; // desarmar; se rearmara cuando DATO7 quede libre
+            BARRERAAUX = HIGH; // desarmar; se rearma si quedan juegos pendientes
+            descontarPremioPendiente(); // este juego ya dio su premio
             infrarrojoDetectando = false;
             infrarrojoDesde = 0;
             putEEPROMUint(5, CONTSALIDA);
@@ -734,6 +759,13 @@ void jugarPinza() {
     unsigned long inicioJuego = millis();
     const unsigned long TIMEOUT_JUEGO_MS = 60000;
 
+    sumarPremioPendiente(); // esta activacion de pinza puede dar 1 premio
+    if (BARRERAAUX == HIGH) {
+        // Estaba desarmada: arrancar deteccion limpia. Si ya estaba armada no se
+        // toca, para no cortar un peluche que este pasando.
+        infrarrojoDetectando = false;
+        infrarrojoDesde = 0;
+    }
     BARRERAAUX = LOW; AUX = 0; BARRERA = LOW;
     if (CREDITO > 0) CREDITO--;
 
@@ -1479,12 +1511,10 @@ void setup() {
         putEEPROM(EEPROM_ID_DISPOSITIVO, ID_DISPOSITIVO);
     }
     aplicarIdDispositivo();
-    // COIN + infrarrojo: no contar nada hasta que se registre el primer juego.
-    if (MODO_MAQUINA == MODO_COIN && BARRERAAUX2 == 0) {
-        premioCoinPendiente = false;
-        BARRERAAUX = HIGH;
-        BARRERA = LOW;
-    }
+    // No contar premios hasta que se registre el primer juego (todos los modos).
+    premiosPendientes = 0;
+    BARRERAAUX = HIGH;
+    BARRERA = LOW;
 
     prevPJFIJO = PJFIJO;
     prevPPFIJO = PPFIJO;
